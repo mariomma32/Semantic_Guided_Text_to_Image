@@ -34,6 +34,8 @@ class SemanticParser:
 
     def parse_graph(self, prompt: str) -> SceneGraph:
         prompt = " ".join(prompt.split())
+        if prompt.isupper():                      # "A RED CAR": spaCy mis-tags all-caps text
+            prompt = prompt.lower()
         if not prompt:
             raise ValueError("prompt is empty")
 
@@ -43,6 +45,7 @@ class SemanticParser:
         # Never lose user intent: if the controlled rendering drops any content word
         # (e.g. an unsupported verb or adjective), fall back to the user's own text.
         graph.refined_prompt = rendered
+        graph.refinement_source = "rendered"
         ambiguous = any(w.startswith("ambiguous attachment") for w in graph.warnings)
         if not rendered or ambiguous or self._missing_content(prompt, rendered) \
                 or not self._same_order(graph, rendered):
@@ -52,6 +55,7 @@ class SemanticParser:
                     "refined_prompt kept as the original text"
                 )
             graph.refined_prompt = self._clean(prompt)
+            graph.refinement_source = "original"
 
         errors = validate(graph.to_dict(), prompt)
         if errors:
@@ -70,13 +74,15 @@ class SemanticParser:
 
     def _same_order(self, graph: SceneGraph, rendered: str) -> bool:
         """Objects must appear in the rendered text in the same order as in the user's prompt."""
-        nouns = [t.lemma_.lower() for t in self.nlp(rendered) if t.pos_ in ("NOUN", "PROPN")]
+        nouns = [{t.lemma_.lower(), t.lower_} for t in self.nlp(rendered) if t.pos_ in ("NOUN", "PROPN")]
         pos = -1
         for o in graph.objects:
             head = o.name.split()[-1]
-            try:
-                pos = nouns.index(head, pos + 1)
-            except ValueError:
+            for k in range(pos + 1, len(nouns)):
+                if head in nouns[k]:
+                    pos = k
+                    break
+            else:
                 return False
         return True
 

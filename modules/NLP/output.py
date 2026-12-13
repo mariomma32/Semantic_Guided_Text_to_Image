@@ -26,8 +26,16 @@ COLORS = {
 # Relations the CV verifier can check from 2D boxes (proposal: left/right/above/below).
 VERIFIABLE_RELATIONS = {"left_of", "right_of", "above", "below"}
 # Relations we extract and keep, but the MVP verifier will report as "unverified".
-OTHER_RELATIONS = {"next_to", "near", "in_front_of", "behind", "on", "in"}
+# "action" = verb relation (wearing, holding, looks at...); "of" / "with" = part/possession links.
+OTHER_RELATIONS = {"next_to", "near", "in_front_of", "behind", "on", "in", "action", "of", "with"}
 SUPPORTED_RELATIONS = VERIFIABLE_RELATIONS | OTHER_RELATIONS
+
+# Nouns that exist only in the plural (one item). spaCy's lemmatiser would turn "jeans" into "jean".
+PLURALIA_TANTUM = {
+    "jeans", "pants", "trousers", "shorts", "glasses", "sunglasses", "scissors", "clothes",
+    "headphones", "goggles", "binoculars", "tongs", "pliers", "leggings", "pajamas", "pyjamas",
+    "overalls", "tights", "boxers", "briefs", "slippers", "earbuds", "tweezers", "stairs",
+}
 
 # Words meaning "some, but not a precise number": count stays None and a warning is raised.
 VAGUE_QUANTITY = {"several", "many", "some", "few", "couple", "multiple", "numerous", "various", "lots", "bunch"}
@@ -60,6 +68,7 @@ class Relationship:
     type: str              # canonical, e.g. "next_to"
     subject_id: int
     object_id: int
+    pos: int = 0                 # internal: token position in the prompt (keeps the original order)
 
     @property
     def verifiable(self) -> bool:
@@ -85,6 +94,8 @@ class SceneGraph:
     context: list[str] = field(default_factory=list)    # scene/style details, never verified
     warnings: list[str] = field(default_factory=list)
     needs_clarification: bool = False
+    # "rendered" = refined_prompt was built from the graph; "original" = safe fallback to the user text
+    refinement_source: str = "original"
 
     def to_dict(self) -> dict:
         return {
@@ -94,6 +105,7 @@ class SceneGraph:
             "context": list(self.context),
             "warnings": list(self.warnings),
             "needs_clarification": self.needs_clarification,
+            "refinement_source": self.refinement_source,
         }
 
 
@@ -107,6 +119,8 @@ _NUM_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "ei
 
 def noun_phrase(o: SceneObject) -> str:
     attrs = " ".join(o.attributes)
+    if o.name in PLURALIA_TANTUM and o.count == 1:      # "jeans", not "a jeans"
+        return f"{attrs} {o.name}".strip()
     if o.count == 1:
         words = f"{attrs} {o.name}".strip()
         article = "an" if words[0].lower() in "aeiou" else "a"
@@ -122,19 +136,35 @@ def noun_phrase(o: SceneObject) -> str:
 
 
 def render(graph: SceneGraph) -> str:
+    """Build the controlled prompt from the graph. Same facts as the user's text, canonical wording.
+
+    * relations with the same subject and verb are merged: "a girl wearing a jacket and jeans"
+    * a relation whose subject is the previous object continues the sentence (chaining)
+    """
     by_id = {o.id: o for o in graph.objects}
+    # 1) group consecutive relations that share subject + relation text
+    groups: list[tuple[int, str, list[int]]] = []
+    for r in graph.relationships:
+        if groups and groups[-1][0] == r.subject_id and groups[-1][1] == r.relation:
+            groups[-1][2].append(r.object_id)
+        else:
+            groups.append((r.subject_id, r.relation, [r.object_id]))
+
     clauses: list[str] = []
     chain_end: int | None = None
+    last_subject: int | None = None
     used: set[int] = set()
-
-    for r in graph.relationships:
-        subj, obj = by_id[r.subject_id], by_id[r.object_id]
-        if clauses and chain_end == subj.id:
-            clauses[-1] += f" {r.relation} {noun_phrase(obj)}"
+    for subject_id, relation, object_ids in groups:
+        subj = by_id[subject_id]
+        targets = " and ".join(noun_phrase(by_id[i]) for i in object_ids)
+        if clauses and (chain_end == subject_id or last_subject == subject_id):
+            clauses[-1] += f" {relation} {targets}"
         else:
-            clauses.append(f"{noun_phrase(subj)} {r.relation} {noun_phrase(obj)}")
-        chain_end = obj.id
-        used.update((subj.id, obj.id))
+            clauses.append(f"{noun_phrase(subj)} {relation} {targets}")
+        last_subject = subject_id
+        chain_end = object_ids[-1] if len(object_ids) == 1 else None
+        used.add(subject_id)
+        used.update(object_ids)
 
     for o in graph.objects:
         if o.id not in used:
